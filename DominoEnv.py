@@ -7,24 +7,16 @@ from sb3_contrib.common.maskable.policies import MaskableActorCriticPolicy
 from sb3_contrib.common.wrappers import ActionMasker
 from sb3_contrib.ppo_mask import MaskablePPO
 
-def conv_hand_for_agent(board, hand):
-    if(board.history != []):
-        possiblePlays = DominoGame.possPlays2Flipped(hand, board)
-    else:
-        possiblePlays = DominoGame.allPlays(hand)
-    converted_hand = np.full((1,42), 0)[0]
-    for i in range(len(possiblePlays)):
-        converted_hand[i*3] = possiblePlays[i][0][0]+1
-        converted_hand[i*3 + 1] = possiblePlays[i][0][1]+1
-        if(possiblePlays[i][1] == "L"):
-            converted_hand[i*3+2] = 0
-        if(possiblePlays[i][1] == "R"):
-            converted_hand[i*3+2] = 1
-    converted_hand = converted_hand.astype("int8")
+def convert_hand_for_agent(board, hand):
+    domSet = DominoGame.domSet
+    converted_hand = np.zeros(len(domSet))
+    for i, domino in enumerate(hand):
+        if domino in domSet:
+            converted_hand[domSet.index(domino)] = 1
     return converted_hand
 
 #right now just converts the 2 edge dominos
-def conv_board_for_agent(board):
+def convert_board_for_agent(board):
     if(board.history == []):
         return [0, 0], [0, 0] #if empty board
     l_dom = [board.d1[0]+1, board.d1[1]+1]
@@ -36,24 +28,26 @@ class DominoEnv(gym.Env):
     def __init__(self):
         super(DominoEnv, self).__init__()
         self.random = Random()
+        # array of all possible dominos
+        self.domSet = DominoGame.domSet
+        self.max_dominos = len(self.domSet) # 28 dominos
 
-        l_r_side = 2
-#         self.action_space = spaces.MultiDiscrete([n_actions, l_r_side])
-
-        #agent chooses domino to play and it's side
-        self.action_space = spaces.MultiDiscrete([7,7, l_r_side])
-
-        #for actionspace possplays
-        #self.action_space = spaces.Discrete(14)
-        
         #FOR NOW JUST SHOW EDGE DOMINOS!!! (easy temp solution)
+        self.observation_space = spaces.Dict({
+            #the current score
+            'current score': spaces.Box(low=0, high=100, shape=(2,), dtype=np.float32),
+
+            # Binary vector indicating which dominoes are in hand
+            'hand': spaces.MultiBinary(self.max_dominos),
+
+            # Current board ends
+            'board_ends': spaces.Box(low=0, high=6, shape=(2,), dtype=np.int32),
+
+            # Number of dominos on board
+            'board_length': spaces.Box(low=0, high=self.max_dominos, shape=(1,), dtype=np.int32)
+        })
         
-        self.observation_space = spaces.MultiDiscrete(
-            [8,8,8,8,# the board l/r dominos - extra state for empty board
-             8,8,2,8,8,2,8,8,2,8,8,2,8,8,2,8,8,2,8,8,2,
-             8,8,2,8,8,2,8,8,2,8,8,2,8,8,2,8,8,2,8,8,2])#the possible plays - extra state for empty possplays
-        
-        #self.observation_space = spaces.Dict({"l_dom":l_dom, "r_dom":r_dom, "p_hand":player_hand})
+        self.action_space = spaces.Discrete(self.max_dominos*2) # domino idx + which side to play
         
 #         # The observation will be the game the agent can see
 #         # this can be described both by Discrete and Box space
@@ -68,53 +62,55 @@ class DominoEnv(gym.Env):
 #         def get_info(self):
 #             return {"history": self.history, "player": self.player, "winner": self.winner}
 
+    def get_observation_space_size(self):
+        """Calculate the total size of the observation space"""
+        score_size = 2  # Box shape=(2,) = 2 elements
+        hand_size = self.max_dominos  # MultiBinary(28) = 28 elements
+        board_ends_size = 2           # Box shape=(2,) = 2 elements
+        board_length_size = 1         # Box shape=(1,) = 1 element
+        total_size = score_size + hand_size + board_ends_size + board_length_size
+        return total_size
+
+    def get_agent_observation(self, board, hand):
+        current_score = np.array(self.game_score, dtype=np.float32)/self.target_score #normalised score
+        l_dom, r_dom = convert_board_for_agent(board)
+        l_dom = np.array([l_dom[0]])/7 #leftmost number, normalised
+        r_dom = np.array([r_dom[1]])/7 #rightmost number, normalised
+        hand = convert_hand_for_agent(board, hand)
+        board_length = np.array([len(board.history)], dtype=np.int32) / 28 #normalised
+        observation = np.concatenate([current_score, hand, l_dom, r_dom, board_length])
+        return observation
+
     def conv_agent_action_to_dom(self, hand, action):
         #convert action to corresponding domino
-        # #CONVERSION FOR POSSPLAYS AS ACTIONSPACE
-        # if(self.board.history != []):
-        #     possiblePlays = DominoGame.possPlays2Flipped(hand, self.board)
-        # else:
-        #     possiblePlays = DominoGame.allPlays(hand)
-        # if(action < len(possiblePlays)):
-        #     return possiblePlays[action]
-        # else:
-        #     return "invalid"
-
-        domino = (action[0],action[1])
-        #check domino in hand
-        if(not (DominoGame.flipIfNeeded(domino) in hand)):
-            return "invalid"
-        side_num = action[2]
-        if(side_num == 0):
+        if(action < self.max_dominos):
             side = "L"
+            domino = self.domSet[action]
         else:
             side = "R"
+            domino = self.domSet[action - self.max_dominos]
+        #check domino is in hand
+        if(not (DominoGame.flipIfNeeded(domino) in hand)):
+            return "invalid"
         return (domino, side)
     
     #returns mask for the action space based on possible plays
     def valid_action_mask(self):
         if(self.board.history != []):
-            possiblePlays = DominoGame.possPlays2Flipped(self.hand1, self.board)
+            possiblePlays = DominoGame.possPlays2(self.hand1, self.board)
         else:
             possiblePlays = DominoGame.allPlays(self.hand1)
-        
-        # #MASK FOR POSSPLAYS AS ACTIONSPACE
-        # masked_array = np.zeros((1,14))[0]
-        # masked_array[:len(possiblePlays)] = 1
+        # possible plays is an array of tuples containing domino, side
 
-        #for when agent returned a domino+side action
-        masked_array = np.zeros((1,16))[0]
-        for i in possiblePlays:
-            l_side = i[0][0]
-            r_side = i[0][1]
-            if(i[1] == "L"):
-                side = 0
+        mask = np.zeros(self.max_dominos*2, dtype=np.int8)
+        for i, play in enumerate(possiblePlays):
+            domino, side = play
+            domino_idx = self.domSet.index(domino)
+            if side == "L":
+                mask[domino_idx] = 1
             else:
-                side = 1
-            masked_array[l_side] = 1
-            masked_array[r_side+7] = 1
-            masked_array[side+14] = 1
-        return masked_array
+                mask[domino_idx + self.max_dominos] = 1
+        return mask
 
     #if the round is over, but not the game (no winner yet)
     def next_round(self):
@@ -131,7 +127,6 @@ class DominoEnv(gym.Env):
         self.hand2 = shuffled[self.hand_size:self.hand_size*2]
         
     def reset(self, seed=None, options=None):
-        self.random.seed()
         #super.reset(seed=seed, options=options)
         self.prev_reward = 0
         self.round_done = False
@@ -157,12 +152,10 @@ class DominoEnv(gym.Env):
         info = {}
         #if agent isnt first to play, then make other player do its play, so that reward isnt messed up (trust me)
         if(self.player_turn != self.player):
-            self.step(self.action_space.sample())
+            observation, reward, self.done, truncated, info = self.step(self.action_space.sample())
 
-        agent_hand = conv_hand_for_agent(self.board, self.hand1)
-        agent_board_l, agent_board_r = conv_board_for_agent(self.board)
-        
-        observation = np.concatenate((agent_board_l, agent_board_r, agent_hand))
+        observation = self.get_agent_observation(self.board, self.hand1)
+        # observation = np.concatenate((agent_board_l, agent_board_r, agent_hand))
         #print(observation)
         #observation = np.array(observation)
 
@@ -187,20 +180,20 @@ class DominoEnv(gym.Env):
             if(move == "invalid"):
                 self.invalid_num += 1
                 reward -= 2
-                ##print("invalid move!!!")
             else:
                 if(self.board.history != []):
-                    possiblePlays = DominoGame.possPlays2Flipped(self.hand1, self.board)
+                    # possiblePlays = DominoGame.possPlays2Flipped(self.hand1, self.board)
+                    possiblePlays = DominoGame.possPlays2(self.hand1, self.board) #agent cant flip right now
                 else:
                     possiblePlays = DominoGame.allPlays(self.hand1)
-                #check if chosen move is valid and play if it is (dom in hand and in possiblePlays)
+                #check if chosen move is valid and play if it is (domino is in hand and in possiblePlays)
                 if((DominoGame.domInHand(DominoGame.flipIfNeeded(move[0]), self.hand1)) and (move in possiblePlays)):
                     DominoGame.playDom(self.player_turn, move[0], self.board, move[1])
                     self.hand1.remove(DominoGame.flipIfNeeded(move[0]))
                     score = DominoGame.scoreBoard(self.board, (bool(self.hand1)))
                     if((self.game_score[0] + score) <= self.target_score):
                         self.game_score[0] += score
-                        reward += score
+                        reward += score*2
                         self.prev_reward = reward
         
                     self.player_turn = (self.player_turn % 2) + 1
@@ -209,7 +202,8 @@ class DominoEnv(gym.Env):
                         self.round_done = True
                         if(DominoGame.gameDone(self.game_score, self.target_score)):
                             self.done = True
-                    
+                    if(self.p2_blocked):
+                        reward += 1
                     #after p1 valid move, p2 does move if not blocked and game/round not finished
                     if(not self.p2_blocked and not self.round_done):
                         self.board, self.hand2, score = DominoGame.makeMove(DominoGame.randomPlayer, self.player_turn, self.hand2, self.board, self.game_score)
@@ -239,24 +233,17 @@ class DominoEnv(gym.Env):
                 self.done = True
         
         if(self.done):
+            #agent lost
             if(self.game_score[0] < self.game_score[1]):
-                reward -= 30
+                reward -= 50
+            #agent won
             else:
-                reward += 30
+                reward += 50
         
         #too many invalid moves will exit game
-        if(self.invalid_num > 16):
-            # print("hand: ", self.hand1)
-            # print("action: ", action)
-            # print("actionMask: ", self.valid_action_mask())
-            # if(self.board.history != []):
-            #     possiblePlays = DominoGame.possPlays2Flipped(self.hand1, self.board)
-            # else:
-            #     possiblePlays = DominoGame.allPlays(self.hand1)
-            # print("possPlays: ", possiblePlays)
-            # print(self.board.history)
-            # print(self.conv_agent_action_to_dom(self.hand1, action))
+        if(self.invalid_num > 10):
             self.done = True
+            print("too many invalid moves")
 
         #if round is over but not game, reset board and hands for next round
         if(self.round_done & (not self.done)):
@@ -274,11 +261,8 @@ class DominoEnv(gym.Env):
 
         info = {"score":self.game_score, "history":self.board.history}
         truncated = False
-        reward
+        # reward
 
-        agent_hand = conv_hand_for_agent(self.board, self.hand1)
-        agent_board_l, agent_board_r = conv_board_for_agent(self.board)
-        
-        observation = np.concatenate((agent_board_l, agent_board_r, agent_hand))
+        observation = self.get_agent_observation(self.board, self.hand1)
 
         return (observation, reward, self.done, truncated, info)
